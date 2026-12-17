@@ -6,15 +6,29 @@ import io
 import time
 from typing import Any
 
-import structlog
 from fastapi import FastAPI, File, HTTPException, UploadFile
-from PIL import Image, ExifTags
+from PIL import ExifTags, Image
 
 from app import __version__
 from app.classifier import INCIDENT_CLASSES, classify
 from app.config import settings
 
-logger = structlog.get_logger()
+try:
+    import structlog
+except ImportError:
+    import logging
+
+    logger = logging.getLogger(__name__)
+
+    def _log_info(event: str, **fields: Any) -> None:
+        logger.info(event, extra=fields)
+
+else:
+    logger = structlog.get_logger()
+
+    def _log_info(event: str, **fields: Any) -> None:
+        logger.info(event, **fields)
+
 
 app = FastAPI(
     title="Đà Nẵng Infrastructure — AI Service",
@@ -25,25 +39,28 @@ app = FastAPI(
 
 def _exif_gps(image_bytes: bytes) -> dict[str, float] | None:
     try:
-        img = Image.open(io.BytesIO(image_bytes))
-        exif = img._getexif() or {}
-        gps_info = exif.get(next(k for k, v in ExifTags.TAGS.items() if v == "GPSInfo"), None)
-        if not gps_info:
-            return None
-        # Convert
-        def _conv(coord, ref):
-            d, m, s = coord
-            val = float(d) + float(m) / 60 + float(s) / 3600
-            if ref in ("S", "W"):
-                val = -val
-            return val
+        with Image.open(io.BytesIO(image_bytes)) as img:
+            exif = img._getexif() or {}
+            gps_info = exif.get(
+                next(k for k, v in ExifTags.TAGS.items() if v == "GPSInfo"),
+                None,
+            )
+            if not gps_info:
+                return None
 
-        lat_ref = gps_info.get(1)
-        lat = gps_info.get(2)
-        lng_ref = gps_info.get(3)
-        lng = gps_info.get(4)
-        if lat and lng and lat_ref and lng_ref:
-            return {"lat": _conv(lat, lat_ref), "lng": _conv(lng, lng_ref)}
+            def _conv(coord, ref):
+                d, m, s = coord
+                val = float(d) + float(m) / 60 + float(s) / 3600
+                if ref in ("S", "W"):
+                    val = -val
+                return val
+
+            lat_ref = gps_info.get(1)
+            lat = gps_info.get(2)
+            lng_ref = gps_info.get(3)
+            lng = gps_info.get(4)
+            if lat and lng and lat_ref and lng_ref:
+                return {"lat": _conv(lat, lat_ref), "lng": _conv(lng, lng_ref)}
     except Exception:  # noqa: BLE001
         return None
     return None
@@ -73,7 +90,7 @@ async def classify_endpoint(file: UploadFile = File(...)) -> dict[str, Any]:
     result = classify(content, file.filename or "img.jpg")
     elapsed_ms = int((time.perf_counter() - started) * 1000)
     gps = _exif_gps(content)
-    logger.info(
+    _log_info(
         "ai.classify",
         primary=result.get("primary_class"),
         confidence=result.get("confidence"),

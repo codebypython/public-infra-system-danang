@@ -1,13 +1,13 @@
-"""YOLOv8 classifier with mock fallback.
+"""YOLOv8 classifier with deterministic mock fallback.
 
 Real mode requires `ultralytics` and `opencv-python-headless`. When unavailable
-or `use_real_model=False`, returns a deterministic-ish mock based on filename hash.
+or `use_real_model=False`, classification uses a deterministic SHA-256 seed
+based on image content.
 """
 
 from __future__ import annotations
 
 import hashlib
-import io
 import random
 from typing import Any
 
@@ -50,6 +50,10 @@ def _load_real_model() -> Any | None:
 
 
 def classify(image_bytes: bytes, filename: str = "image.jpg") -> dict[str, Any]:
+    """Classify image bytes using the real model or deterministic fallback."""
+    if not image_bytes:
+        raise ValueError("Image bytes must not be empty")
+
     if settings.use_real_model:
         model = _load_real_model()
         if model is not None:
@@ -90,8 +94,8 @@ def _classify_real(model: Any, image_bytes: bytes) -> dict[str, Any]:
 
 
 def _classify_mock(image_bytes: bytes, filename: str) -> dict[str, Any]:
-    """Deterministic mock — same image yields same class for stable tests."""
-    seed = int(hashlib.md5(image_bytes[:4096]).hexdigest(), 16) % (10**8)
+    """Deterministic mock — identical image bytes yield identical results."""
+    seed = int(hashlib.sha256(image_bytes[:4096]).hexdigest(), 16) % (10**8)
     rng = random.Random(seed)
     primary = rng.choice(INCIDENT_CLASSES)
     confidence = round(rng.uniform(0.62, 0.94), 3)
@@ -107,7 +111,7 @@ def _classify_mock(image_bytes: bytes, filename: str) -> dict[str, Any]:
             ],
         }
     ]
-    # Add 0–2 secondary detections sometimes
+    # Add 0–2 secondary detections sometimes.
     for _ in range(rng.randint(0, 2)):
         detections.append(
             {

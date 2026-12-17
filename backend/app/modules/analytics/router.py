@@ -3,20 +3,25 @@
 from __future__ import annotations
 
 import io
-from datetime import datetime, timedelta
-from typing import Any
+from datetime import UTC, datetime, timedelta
 
 import h3
 import openpyxl
 from fastapi import APIRouter, Depends, Query
 from fastapi.responses import StreamingResponse
-from sqlalchemy import case, func, select
+from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.security import require_roles
 from app.db.models import Asset, IncidentReport, MaintenanceLog, Task
 from app.db.session import get_db
 from app.utils.geo import point_lng_lat
+
+from app.services.analytics import (
+    _as_utc,
+    _asset_age_and_maintenance_days,
+    compute_asset_risk_score,
+)
 
 router = APIRouter(prefix="/analytics", tags=["analytics"])
 
@@ -61,7 +66,7 @@ async def kpi(
     period: str = Query("month", pattern="^(week|month|quarter|year)$"),
 ):
     delta = {"week": 7, "month": 30, "quarter": 90, "year": 365}[period]
-    since = datetime.utcnow() - timedelta(days=delta)
+    since = datetime.now(UTC) - timedelta(days=delta)
     total_reports = int(
         (
             await db.execute(
@@ -127,8 +132,8 @@ async def predictive(
     auth=Depends(require_roles("operator", "admin")),
     limit: int = Query(20, ge=1, le=200),
 ):
-    """Simple risk score = age_days * 0.001 + recent_reports_count * 0.5
-    (placeholder for ML model — production uses scikit-learn pickle)."""
+    """Rank assets using age, recent incident reports and maintenance history."""
+    today = datetime.now(UTC)
     res = await db.execute(
         select(
             Asset.id,
@@ -142,29 +147,35 @@ async def predictive(
         .outerjoin(
             IncidentReport,
             (IncidentReport.related_asset_id == Asset.id)
-            & (IncidentReport.created_at > datetime.utcnow() - timedelta(days=180)),
+            & (IncidentReport.created_at > today - timedelta(days=180)),
         )
         .where(Asset.deleted_at.is_(None))
         .group_by(Asset.id)
     )
     rows = res.all()
-    today = datetime.utcnow()
     scored = []
     for r in rows:
-        age_days = (today - r.installed_at).days if r.installed_at else 365
-        since_maint = (
-            (today - r.last_maintained_at).days if r.last_maintained_at else age_days
+        recent_reports = int(r.recent_reports)
+        _, since_maint = _asset_age_and_maintenance_days(
+            r.installed_at,
+            r.last_maintained_at,
+            today,
         )
-        risk = age_days * 0.001 + int(r.recent_reports) * 0.5 + since_maint * 0.002
+        risk = compute_asset_risk_score(
+            installed_at=r.installed_at,
+            last_maintained_at=r.last_maintained_at,
+            recent_reports=recent_reports,
+            now=today,
+        )
         scored.append(
             {
                 "id": r.id,
                 "code": r.code,
                 "name": r.name,
                 "asset_type": r.asset_type,
-                "recent_reports": int(r.recent_reports),
+                "recent_reports": recent_reports,
                 "since_maintenance_days": since_maint,
-                "risk_score": round(risk, 3),
+                "risk_score": risk,
             }
         )
     scored.sort(key=lambda x: x["risk_score"], reverse=True)
@@ -248,7 +259,7 @@ async def trend(
     auth=Depends(require_roles("operator", "admin")),
     days: int = Query(30, ge=1, le=365),
 ):
-    since = datetime.utcnow() - timedelta(days=days)
+    since = datetime.now(UTC) - timedelta(days=days)
     res = await db.execute(
         select(
             func.date_trunc("day", IncidentReport.created_at).label("day"),
